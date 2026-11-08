@@ -1271,10 +1271,10 @@ function wesnoth.wml_actions.handle_orb(cfg)
 				wesnoth.interface.color_adjust(-10*j, 45*j, -10*j)
 				wesnoth.interface.delay(125)
 			end
-		end
-		if wml.variables["automata_notification_state"] == 1 and #orb_colors > 1 then
-			wesnoth.wml_actions.message({x=x,y=y,message=_"This time the machine did not activate.\nThere must be a way to safely break the orbs!"})
-			wml.variables["automata_notification_state"] = 2
+			if wml.variables["automata_notification_state"] == 1 then
+				wesnoth.wml_actions.message({x=x,y=y,message=_"This time the machine did not activate.\nThere must be a way to safely break the orbs!"})
+				wml.variables["automata_notification_state"] = 2
+			end
 		end
 	end
 	for j, color in ipairs(orb_colors) do
@@ -1559,7 +1559,7 @@ function wesnoth.wml_actions.engine_activation_sequence(cfg)
 	local theta = hexutils.angle_between_hexes_cartesian(machine_x, machine_y, unit_x, unit_y)
 	local retreat_x = nil
 	local retreat_y = nil
-	-- in case player debug-teleports to the machine
+	-- in case player cheats and debug-teleports to the machine
 	if unit_x ~= machine_x or unit_y ~= machine_y then
 		for i = 1, 10 do
 			local test_x, test_y = hexutils.find_offset_hex_polar_cartesian(machine_x, machine_y, i, theta)
