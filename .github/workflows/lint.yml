@@ -25,7 +25,7 @@ jobs:
           wesnoth-version: ${{ env.WESNOTH_VERSION }}
           flags: -C
       - name: Verify images
-        uses: czyzby/wesnoth-png-optimizer@v1
+        uses: cooljeanius/wesnoth-png-optimizer@v1
         if: always()
         with:
           wesnoth-version: ${{ env.WESNOTH_VERSION }}
