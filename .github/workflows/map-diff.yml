@@ -1,0 +1,91 @@
+---
+# Renders visual diffs of changed maps. This runs PR code paths with a
+# read-only token; map-diff-comment.yml publishes the results.
+name: Map Diff
+
+on:
+  pull_request:
+    paths:
+      - '**.map'
+
+permissions:
+  contents: read
+
+env:
+  WESNOTH_VERSION: 1.19.28
+  TOOL_DIR: wesnoth/utils/wesnoth-map-diff
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout add-on
+        uses: actions/checkout@v7
+        with:
+          path: addon
+          fetch-depth: 2
+          persist-credentials: false
+      # The tool loads terrain data from ../../../, so it must live in utils/
+      - name: Checkout Wesnoth terrain data
+        uses: actions/checkout@v7
+        with:
+          repository: wesnoth/wesnoth
+          ref: ${{ env.WESNOTH_VERSION }}
+          path: wesnoth
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /data/core/terrain.cfg
+            /data/core/images/terrain/
+            /data/core/images/flags/flag-1.png
+            /data/core/images/misc/
+            /images/editor/brush.png
+      - name: Checkout map-diff tool
+        uses: actions/checkout@v7
+        with:
+          repository: cooljeanius/wesnoth-map-diff
+          ref: d5131f7b0197ecd20b0ac52be7a927836c2677ce
+          path: ${{ env.TOOL_DIR }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Build tool
+        working-directory: ${{ env.TOOL_DIR }}
+        run: npm ci && npm run build:prod
+      - name: Install ImageMagick
+        run: sudo apt-get update -q && sudo apt-get install -y -q imagemagick
+      - name: Render map diffs
+        run: |
+          mkdir -p out
+          failed=0
+          git -C addon diff -z --name-status --diff-filter=MR HEAD^1 HEAD -- '*.map' > changes
+          while IFS= read -r -d '' status; do
+            IFS= read -r -d '' old_path
+            new_path=$old_path
+            if [[ $status == R* ]]; then
+              IFS= read -r -d '' new_path
+            fi
+            # The publishing workflow derives the same name from the path
+            name=$(printf '%s' "$new_path" | sha256sum | cut -c1-16)
+            echo "Rendering $new_path"
+            git -C addon show "HEAD^1:$old_path" > old.map
+            git -C addon show "HEAD:$new_path" > new.map
+            if node "$TOOL_DIR/build/index.js" old.map new.map diff.png > render.log 2>&1 &&
+                convert diff.png -resize '2400x2400>' -quality 85 "out/$name.jpg"; then
+              rm diff.png
+            else
+              tail -n 20 render.log
+              echo "::error::Could not render $new_path"
+              failed=1
+            fi
+          done < changes
+          exit "$failed"
+      - name: Upload images
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: map-diff
+          path: out/
+          if-no-files-found: ignore

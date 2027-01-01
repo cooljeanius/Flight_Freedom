@@ -1,0 +1,115 @@
+---
+# Publishes the images from map-diff.yml. This has write access, so it must
+# never check out or execute PR content, and treats the artifact as untrusted.
+name: Map Diff Comment
+
+on:
+  workflow_run:
+    workflows: [Map Diff]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: >-
+    map-diff-comment-${{ github.event.workflow_run.head_repository.full_name
+    }}-${{ github.event.workflow_run.head_branch }}
+
+jobs:
+  comment:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      IMAGE_BRANCH: map-diff-images
+    steps:
+      - name: Publish images and comment
+        run: |
+          # Fork PRs are not listed in the event, so look them up by head commit
+          pr=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
+            --jq ".[] | select(.head.sha == \"$HEAD_SHA\") | .number" | head -n 1)
+          if [[ -z $pr ]]; then
+            echo "No open PR has head $HEAD_SHA"
+            exit 0
+          fi
+          if ! gh run download "$RUN_ID" -n map-diff -D artifact; then
+            echo "No images to publish"
+            exit 0
+          fi
+
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git init -q images
+          cd images
+          git remote add origin "https://github.com/$GH_REPO.git"
+          if git ls-remote --exit-code origin "refs/heads/$IMAGE_BRANCH" > /dev/null; then
+            git fetch -q --depth=1 origin "$IMAGE_BRANCH"
+            git checkout -q -b "$IMAGE_BRANCH" FETCH_HEAD
+          else
+            git checkout -q --orphan "$IMAGE_BRANCH"
+          fi
+
+          dir="pr-$pr/$HEAD_SHA"
+          mkdir -p "$dir"
+          paths=()
+          names=()
+          while IFS= read -r path; do
+            # Skip anything that could inject markup into the comment
+            [[ $path =~ ^[A-Za-z0-9_./\ -]+\.map$ ]] || continue
+            name=$(printf '%s' "$path" | sha256sum | cut -c1-16).jpg
+            src="../artifact/$name"
+            [[ -f $src && ! -L $src ]] || continue
+            [[ $(file -b --mime-type "$src") == image/jpeg ]] || continue
+            cp "$src" "$dir/$name"
+            paths+=("$path")
+            names+=("$name")
+          done < <(gh api --paginate "repos/$GH_REPO/pulls/$pr/files?per_page=100" \
+            --jq '.[] | select(.status == "modified" or .status == "renamed") | .filename')
+          if (( ${#paths[@]} == 0 )); then
+            echo "No images to publish"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$dir"
+          git diff --cached --quiet || git commit -q -m "Map diffs for PR #$pr at $HEAD_SHA"
+          for attempt in 1 2 3; do
+            git push -q origin "HEAD:$IMAGE_BRANCH" && break
+            (( attempt < 3 )) || exit 1
+            git fetch -q origin "$IMAGE_BRANCH"
+            git rebase -q FETCH_HEAD
+          done
+          commit=$(git rev-parse HEAD)
+
+          marker='<!-- map-diff -->'
+          {
+            echo "$marker"
+            echo "## Map diffs for ${HEAD_SHA:0:7} (old on the left, new on the right)"
+            for i in "${!paths[@]}"; do
+              url="https://raw.githubusercontent.com/$GH_REPO/$commit/$dir/${names[i]}"
+              printf '\n<details open><summary><code>%s</code></summary>\n\n' "${paths[i]}"
+              printf '<a href="%s"><img src="%s"></a>\n</details>\n' "$url" "$url"
+            done
+          } > ../comment.md
+
+          id=$(gh api --paginate "repos/$GH_REPO/issues/$pr/comments?per_page=100" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and
+              (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          if [[ -n $id ]]; then
+            gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@../comment.md > /dev/null
+          else
+            gh pr comment "$pr" --body-file ../comment.md
+          fi
